@@ -1,0 +1,602 @@
+"""Qubo hub integration helper for Home Assistant."""
+
+import asyncio
+from datetime import timedelta
+import json
+import logging
+import math
+import ssl
+import time
+
+import aiohttp
+import paho.mqtt.client as mqtt
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.event import async_track_time_interval
+
+from .session import SessionRejected, persist_phone_session, refresh_credentials
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class QuboHubError(RuntimeError):
+    """A refresh or lifecycle failure that prevents command publication."""
+
+
+class QuboSession:
+    """Share account credentials and serialize refresh across plug connections."""
+
+    def __init__(self, access_token, refresh_token, expires_at):
+        self.access_token = access_token
+        self.refresh_token = refresh_token
+        self.expires_at = expires_at
+        self.lock = asyncio.Lock()
+
+
+class QuboHub:
+    """Qubo hub integration helper for Home Assistant."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        session,
+        access_token,
+        refresh_token,
+        user_uuid,
+        device_uuid,
+        unit_uuid,
+        expires_at,
+        initial_state,
+        device_name,
+        handle_name,
+        client_id,  # Accept the client_id in the constructor
+        initial_availability,
+        *, entry=None, phone_auth=False, auth=None, device_type="plug",
+        initial_metrics=None, initial_speed="1", initial_mode="auto"
+    ) -> None:
+        """Initialize the Qubo hub."""
+        self.hass = hass
+        self.session = session
+        self._access_token = access_token
+        self._refresh_token = refresh_token
+        self._expires_at = expires_at
+        self._auth = auth
+        self._lifecycle_lock = auth.lock if auth is not None else asyncio.Lock()
+        self._stopped = False
+        self._entry = entry
+        self._phone_auth = phone_auth
+        self._reauth_started = False
+        self._mqtt_auth_rejected = False
+        self._last_reauth_attempt = None
+        self._mqtt_needs_restart = False
+        self._mqtt_tls_configured = False
+
+        self._user_uuid = user_uuid
+        self.device_uuid = device_uuid
+        self._unit_uuid = unit_uuid
+        self.device_name = device_name
+        self._handle_name = handle_name
+        self._client_id = client_id
+        self.device_type = device_type
+        self.speed = initial_speed
+        self.mode = initial_mode
+
+        self.state = initial_state
+        self.available = initial_availability
+        self.metrics = {
+            "power": None,
+            "current": None,
+            "voltage": None,
+            "consumption": None,
+            "duration": None,
+        }
+        for key in ("pm25", "filter_hours"):
+            value = (initial_metrics or {}).get(key)
+            try:
+                number = float(value)
+                if math.isfinite(number) and number >= 0:
+                    self.metrics[key] = number
+            except (TypeError, ValueError, OverflowError):
+                pass
+        self._callbacks = set()
+        self._unsub_refresh = None
+
+        self._topic_control_switch = (
+            f"/control/{unit_uuid}/{device_uuid}/lcSwitchControl"
+        )
+        self._topic_monitor_switch = (
+            f"/monitor/{unit_uuid}/{device_uuid}/lcSwitchControl"
+        )
+        self._topic_control_meter = (
+            f"/control/{unit_uuid}/{device_uuid}/meteringRefresh"
+        )
+        self._topic_monitor_meter = f"/monitor/{unit_uuid}/{device_uuid}/plugMetering"
+        self._topic_monitor_heartbeat = f"/monitor/{unit_uuid}/{device_uuid}/heartbeat"
+        self._topic_monitor_fan_speed = f"/monitor/{unit_uuid}/{device_uuid}/fanSpeedControl"
+        self._topic_monitor_fan_mode = f"/monitor/{unit_uuid}/{device_uuid}/fanControlMode"
+        self._topic_monitor_aqi = f"/monitor/{unit_uuid}/{device_uuid}/aqiStatus"
+        self._topic_monitor_filter = f"/monitor/{unit_uuid}/{device_uuid}/filterReset"
+
+        self._mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+        # self._mqtt_client.tls_set(cert_reqs=ssl.CERT_NONE)
+        self._mqtt_client.username_pw_set(
+            username=self._user_uuid, password=self._access_token
+        )
+        self._mqtt_client.on_connect = self._on_connect
+        self._mqtt_client.on_message = self._on_message
+
+    def register_callback(self, callback):
+        """Register a callback to be called when the state updates."""
+        self._callbacks.add(callback)
+
+    def unregister_callback(self, callback):
+        """Unregister a callback."""
+        self._callbacks.discard(callback)
+
+    def _publish_update(self):
+        for callback in self._callbacks:
+            callback()
+
+    def _on_connect(self, client, userdata, flags, rc):
+        if self._phone_auth and rc in (4, 5):
+            # Paho invokes this on its network thread. Fail closed immediately,
+            # then serialize shutdown and reauth on the HA event loop.
+            self._mqtt_auth_rejected = True
+            try:
+                self.hass.loop.call_soon_threadsafe(self._schedule_mqtt_auth_failure)
+            except RuntimeError:
+                pass  # The HA event loop is already closed.
+            return
+        if self._phone_auth and (self._reauth_started or self._mqtt_auth_rejected or time.time() >= self._expires_at):
+            return
+        if rc == 0:
+            _LOGGER.debug("Successfully connected to Qubo MQTT broker")
+            topics = [self._topic_monitor_switch, self._topic_monitor_heartbeat]
+            if self.device_type == "purifier":
+                topics.extend((self._topic_monitor_fan_speed, self._topic_monitor_fan_mode,
+                               self._topic_monitor_aqi, self._topic_monitor_filter))
+            else:
+                topics.append(self._topic_monitor_meter)
+            client.subscribe([(topic, 0) for topic in topics])
+        else:
+            _LOGGER.error("Failed to connect to Qubo MQTT broker, return code %s", rc)
+
+    def _schedule_mqtt_auth_failure(self):
+        """Schedule rejection handling on the HA loop, not Paho's thread."""
+        if not self._stopped:
+            self.hass.async_create_task(self._handle_mqtt_auth_failure())
+
+    async def _handle_mqtt_auth_failure(self):
+        try:
+            async with self._lifecycle_lock:
+                if not self._stopped:
+                    await self._expire_phone_session()
+        except Exception:
+            _LOGGER.exception("Unable to handle Qubo MQTT authentication failure")
+
+    @staticmethod
+    def _mqtt_object(data, *path):
+        """Read an optional object path, rejecting non-object containers."""
+        if not isinstance(data, dict):
+            raise ValueError("Expected an object")
+        for key in path:
+            data = data.get(key, {})
+            if not isinstance(data, dict):
+                raise ValueError("Expected an object")
+        return data
+
+    @staticmethod
+    def _mqtt_number(value):
+        """Accept numeric wire values, but not booleans or invalid readings."""
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError("Expected a number")
+        number = float(value)
+        if not math.isfinite(number) or number < 0:
+            raise ValueError("Expected a finite nonnegative number")
+        return number
+
+    @staticmethod
+    def _reject_json_constant(value):
+        """Reject nonstandard JSON constants without exposing input in logs."""
+        raise ValueError("Invalid JSON constant")
+
+    def _on_message(self, client, userdata, msg):
+        # Filter before decoding: only these exact topics are subscribed.
+        try:
+            topic = msg.topic
+        except UnicodeError:
+            return
+        if topic not in (
+            self._topic_monitor_switch,
+            self._topic_monitor_meter,
+            self._topic_monitor_heartbeat,
+            self._topic_monitor_fan_speed,
+            self._topic_monitor_fan_mode,
+            self._topic_monitor_aqi,
+            self._topic_monitor_filter,
+        ):
+            return
+        if len(msg.payload) > 64 * 1024:
+            return
+
+        try:
+            payload = json.loads(
+                msg.payload.decode("utf-8"),
+                parse_constant=self._reject_json_constant,
+            )
+            devices = self._mqtt_object(payload, "devices")
+            if topic == self._topic_monitor_heartbeat:
+                if "operationState" not in devices:
+                    return
+                operation_state = devices["operationState"]
+                if operation_state not in ("online", "offline"):
+                    return
+                self.hass.loop.call_soon_threadsafe(
+                    self._apply_mqtt_update, None, {}, operation_state == "online"
+                )
+                return
+
+            service = {
+                self._topic_monitor_switch: "lcSwitchControl",
+                self._topic_monitor_meter: "plugMetering",
+                self._topic_monitor_fan_speed: "fanSpeedControl",
+                self._topic_monitor_fan_mode: "fanControlMode",
+                self._topic_monitor_aqi: "aqiStatus",
+                self._topic_monitor_filter: "filterReset",
+            }[topic]
+            data = self._mqtt_object(
+                devices, "services", service, "events", "stateChanged"
+            )
+            metrics = {}
+            if topic == self._topic_monitor_switch:
+                if "power" not in data or data["power"] not in ("on", "off"):
+                    return
+                state = data["power"] == "on"
+            elif topic == self._topic_monitor_meter:
+                state = None
+                for key in ("power", "current", "voltage", "consumption", "duration"):
+                    if key not in data:
+                        continue
+                    number = self._mqtt_number(data[key])
+                    # Keep the last good voltage for sensor glitches <= 50 V.
+                    if key == "voltage" and number <= 50:
+                        continue
+                    metrics[key] = int(number) if key == "duration" else number
+                if not any(
+                    key in data
+                    for key in ("power", "current", "voltage", "consumption", "duration")
+                ):
+                    return
+            elif topic == self._topic_monitor_fan_speed:
+                speed = data.get("speed")
+                if str(speed) not in ("1", "2", "3"):
+                    return
+                metrics["fan_speed"] = str(speed)
+                state = None
+            elif topic == self._topic_monitor_fan_mode:
+                mode = data.get("state")
+                if not isinstance(mode, str) or mode.lower() not in ("auto", "manual", "sleep", "qsensai"):
+                    return
+                metrics["fan_mode"] = mode.lower()
+                state = None
+            elif topic == self._topic_monitor_aqi:
+                if "PM25" not in data:
+                    return
+                metrics["pm25"] = self._mqtt_number(data["PM25"])
+                state = None
+            else:
+                if "timeRemaining" not in data:
+                    return
+                metrics["filter_hours"] = self._mqtt_number(data["timeRemaining"])
+                state = None
+        except (UnicodeError, ValueError, TypeError, OverflowError, RecursionError):
+            # No per-message logging: hostile input must not leak payloads or
+            # create an unbounded log flood (even with debug logging enabled).
+            return
+
+        # Validation completes before queuing one atomic HA-loop update.
+        self.hass.loop.call_soon_threadsafe(
+            self._apply_mqtt_update, state, metrics, True
+        )
+
+    def _apply_mqtt_update(self, state, metrics, available):
+        """Apply a fully validated message and notify only on the HA loop."""
+        if self._phone_auth and (self._reauth_started or self._mqtt_auth_rejected or time.time() >= self._expires_at):
+            return
+        changed = state is not None or bool(metrics) or self.available != available
+        if state is not None:
+            self.state = state
+        for key, value in metrics.items():
+            if key == "fan_speed":
+                self.speed = value
+            elif key == "fan_mode":
+                self.mode = value
+            else:
+                self.metrics[key] = value
+        self.available = available
+        if changed:
+            self._publish_update()
+
+    async def _async_mqtt_job(self, job):
+        """Keep the lifecycle lock held until a cancelled executor job finishes."""
+        task = asyncio.ensure_future(self.hass.async_add_executor_job(job))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Repeated cancellation must not release the lock while the worker
+            # can still reconnect a client that stop() is about to tear down.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+            task.result()
+            raise
+
+    async def start(self):
+        """Start MQTT without racing a refresh or an unload."""
+        async with self._lifecycle_lock:
+            if self._phone_auth and time.time() >= self._expires_at:
+                from homeassistant.exceptions import ConfigEntryAuthFailed
+                raise ConfigEntryAuthFailed("Qubo phone session expired")
+
+            def connect_mqtt():
+                if not self._mqtt_tls_configured:
+                    context = ssl.create_default_context()
+                    self._mqtt_client.tls_set_context(context)
+                    self._mqtt_tls_configured = True
+                self._mqtt_client.connect("mqtt.platform.quboworld.com", 8883, 60)
+                self._mqtt_client.loop_start()
+
+            await self._async_mqtt_job(connect_mqtt)
+            self._stopped = False
+            if self._unsub_refresh is None:
+                refresh_callback = (
+                    self._periodic_purifier_refresh
+                    if self.device_type == "purifier"
+                    else self._periodic_meter_refresh if self._phone_auth
+                    else self._send_meter_refresh
+                )
+                self._unsub_refresh = async_track_time_interval(
+                    self.hass, refresh_callback, timedelta(seconds=60)
+                )
+
+        if self.device_type == "purifier":
+            await self._send_purifier_refreshes()
+        elif self._phone_auth:
+            await self._periodic_meter_refresh()
+        else:
+            await self._send_meter_refresh()
+
+    async def stop(self):
+        """Serialize teardown with refresh; never join Paho's thread on HA's loop."""
+        async with self._lifecycle_lock:
+            self._stopped = True
+            if self._unsub_refresh:
+                self._unsub_refresh()
+                self._unsub_refresh = None
+
+            def stop_mqtt():
+                self._mqtt_client.disconnect()
+                self._mqtt_client.loop_stop()
+
+            await self._async_mqtt_job(stop_mqtt)
+
+    async def _periodic_meter_refresh(self, now=None):
+        """Keep a quiet timer to retry dismissed reauth flows."""
+        try:
+            await self._send_meter_refresh(now)
+        except QuboHubError:
+            if not self._reauth_started:
+                raise
+
+    async def _periodic_purifier_refresh(self, now=None):
+        """Request fresh PM2.5 and filter data, while handling phone reauth."""
+        try:
+            await self._send_purifier_refreshes(now)
+        except QuboHubError:
+            if not self._reauth_started:
+                raise
+
+    async def _expire_phone_session(self):
+        """Disconnect and request a new OTP when credentials cannot be renewed."""
+        if not self._reauth_started:
+            self._reauth_started = True
+            self.available = False
+            self._publish_update()
+            def disconnect():
+                try:
+                    self._mqtt_client.disconnect()
+                finally:
+                    self._mqtt_client.loop_stop()
+            try:
+                await self._async_mqtt_job(disconnect)
+            except (OSError, RuntimeError):
+                _LOGGER.warning("Unable to disconnect expired Qubo session")
+        # HA deduplicates active flows. Retrying allows recovery if the user
+        # dismissed a flow or entered a different account; no OTP is sent here.
+        now = time.monotonic()
+        if self._last_reauth_attempt is None or now - self._last_reauth_attempt >= 60:
+            self._last_reauth_attempt = now
+            try:
+                self._entry.async_start_reauth(self.hass)
+            except Exception:
+                _LOGGER.exception("Unable to start Qubo reauthentication")
+
+    async def _async_refresh_token_if_needed(self):
+        # The expiry check must be inside the same lock as refresh and teardown:
+        # concurrent commands must not rotate the same refresh token twice.
+        async with self._lifecycle_lock:
+            if self._stopped:
+                raise QuboHubError("Qubo hub is stopped")
+            if self._phone_auth and (self._reauth_started or self._mqtt_auth_rejected):
+                await self._expire_phone_session()
+                raise QuboHubError("Qubo phone session requires reauthentication")
+            if self._auth is not None:
+                if self._access_token != self._auth.access_token:
+                    self._mqtt_needs_restart = True
+                self._access_token = self._auth.access_token
+                self._refresh_token = self._auth.refresh_token
+                self._expires_at = self._auth.expires_at
+            if self._phone_auth and time.time() >= self._expires_at and not self._refresh_token:
+                await self._expire_phone_session()
+                raise QuboHubError("Qubo phone session requires reauthentication")
+            if time.time() < self._expires_at and not self._mqtt_needs_restart:
+                return
+
+            try:
+                if time.time() >= self._expires_at:
+                    _LOGGER.info("Qubo access token expired. Refreshing")
+                    access_token, refresh_token, expires_at = await refresh_credentials(
+                        self.session, self._user_uuid, self._client_id,
+                        self._access_token, self._refresh_token, now=time.time(), phone=self._phone_auth,
+                    )
+                    if self._phone_auth:
+                        persist_phone_session(self.hass, self._entry, access_token, refresh_token, expires_at)
+                    self._access_token = access_token
+                    self._refresh_token = refresh_token
+                    self._expires_at = expires_at
+                    if self._auth is not None:
+                        self._auth.access_token = access_token
+                        self._auth.refresh_token = refresh_token
+                        self._auth.expires_at = expires_at
+                    self._mqtt_needs_restart = True
+
+                def restart_mqtt():
+                    self._mqtt_client.disconnect()
+                    self._mqtt_client.loop_stop()
+                    self._mqtt_client.username_pw_set(
+                        username=self._user_uuid, password=self._access_token
+                    )
+                    self._mqtt_client.connect("mqtt.platform.quboworld.com", 8883, 60)
+                    self._mqtt_client.loop_start()
+
+                await self._async_mqtt_job(restart_mqtt)
+                self._mqtt_needs_restart = False
+            except SessionRejected:
+                if self._phone_auth:
+                    await self._expire_phone_session()
+                raise QuboHubError("Qubo session refresh rejected") from None
+            except (
+                aiohttp.ClientError, TimeoutError, ValueError, TypeError,
+                OSError, RuntimeError,
+            ):
+                # Do not leak response bodies/tokens or allow commands to proceed
+                # after an HTTP, validation, or MQTT restart failure.
+                raise QuboHubError("Unable to refresh Qubo connection") from None
+
+
+    async def turn_on(self):
+        """Turn on the device."""
+        await self._async_refresh_token_if_needed()
+        payload = {
+            "command": {
+                "devices": {
+                    "deviceUUID": self.device_uuid,
+                    "handleName": self._handle_name,
+                    "services": {
+                        "lcSwitchControl": {
+                            "attributes": {"power": "on"},
+                            "instanceId": 0,
+                        }
+                    },
+                }
+            },
+            "deviceUUID": self.device_uuid,
+            "msgSequenceId": int(time.time() * 1000),
+            "srcDeviceId": self._client_id,  # Use the client_id we saved from the config flow
+            "timestamp": int(time.time() * 1000),
+        }
+        self._mqtt_client.publish(self._topic_control_switch, json.dumps(payload))
+
+    async def turn_off(self):
+        """Turn off the device."""
+        await self._async_refresh_token_if_needed()
+        payload = {
+            "command": {
+                "devices": {
+                    "deviceUUID": self.device_uuid,
+                    "handleName": self._handle_name,
+                    "services": {
+                        "lcSwitchControl": {
+                            "attributes": {"power": "off"},
+                            "instanceId": 0,
+                        }
+                    },
+                }
+            },
+            "deviceUUID": self.device_uuid,
+            "msgSequenceId": int(time.time() * 1000),
+            "srcDeviceId": self._client_id,  # Use the client_id we saved from the config flow
+            "timestamp": int(time.time() * 1000),
+        }
+        self._mqtt_client.publish(self._topic_control_switch, json.dumps(payload))
+
+    def _publish_purifier_set(self, service, attributes):
+        payload = {"command": {"devices": {
+            "deviceUUID": self.device_uuid,
+            "handleName": self._handle_name,
+            "services": {service: {"attributes": attributes, "instanceId": 0}},
+        }}}
+        self._mqtt_client.publish(
+            f"/control/{self._unit_uuid}/{self.device_uuid}/{service}",
+            json.dumps(payload),
+        )
+
+    def _publish_purifier_request(self, service, command):
+        payload = {"command": {"devices": {
+            "deviceUUID": self.device_uuid,
+            "handleName": self._handle_name,
+            "services": {service: {"commands": {
+                command: {"instanceId": 0, "parameters": {}}
+            }}},
+        }}}
+        self._mqtt_client.publish(
+            f"/control/{self._unit_uuid}/{self.device_uuid}/{service}",
+            json.dumps(payload),
+        )
+
+    async def purifier_turn_on(self):
+        await self._async_refresh_token_if_needed()
+        self._publish_purifier_set("lcSwitchControl", {"power": "on"})
+
+    async def purifier_turn_off(self):
+        await self._async_refresh_token_if_needed()
+        self._publish_purifier_set("lcSwitchControl", {"power": "off"})
+
+    async def purifier_set_speed(self, speed):
+        await self._async_refresh_token_if_needed()
+        self._publish_purifier_set("fanSpeedControl", {"speed": str(speed)})
+
+    async def purifier_set_mode(self, mode):
+        await self._async_refresh_token_if_needed()
+        self._publish_purifier_set("fanControlMode", {"state": mode})
+
+    async def _send_purifier_refreshes(self, now=None):
+        await self._async_refresh_token_if_needed()
+        self._publish_purifier_request("aqiRefresh", "refresh")
+        self._publish_purifier_request("filterReset", "getCurrentStatus")
+
+    async def _send_meter_refresh(self, now=None):
+        _LOGGER.debug("Requesting meter refresh for Qubo device %s", self.device_uuid)
+        await self._async_refresh_token_if_needed()
+        payload = {
+            "command": {
+                "devices": {
+                    "deviceUUID": self.device_uuid,
+                    "handleName": self._handle_name,
+                    "services": {
+                        "meteringRefresh": {
+                            "attributes": {"duration": "60"},
+                            "instanceId": 0,
+                        }
+                    },
+                }
+            },
+            "deviceUUID": self.device_uuid,
+            "msgSequenceId": int(time.time() * 1000),
+            "srcDeviceId": self._client_id,  # Use the client_id we saved from the config flow
+            "timestamp": int(time.time() * 1000),
+        }
+        _LOGGER.debug("Publishing meter refresh payload to topic %s: %s", self._topic_control_meter, payload)
+        self._mqtt_client.publish(self._topic_control_meter, json.dumps(payload))
