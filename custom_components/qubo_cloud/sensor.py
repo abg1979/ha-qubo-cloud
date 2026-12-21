@@ -11,10 +11,11 @@ from homeassistant.const import (
     UnitOfEnergy,
     UnitOfPower,
     UnitOfTime,
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    UnitOfDensity,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 
@@ -46,14 +47,14 @@ SENSOR_TYPES = [
         "name": "Consumption Today",
         "device_class": SensorDeviceClass.ENERGY,
         "unit": UnitOfEnergy.KILO_WATT_HOUR,
-        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "state_class": SensorStateClass.TOTAL,
     },
     {
         "key": "duration",
         "name": "Time On Today",
         "device_class": SensorDeviceClass.DURATION,
         "unit": UnitOfTime.MINUTES,
-        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "state_class": SensorStateClass.TOTAL,
     },
 ]
 
@@ -84,7 +85,7 @@ class QuboPurifierSensor(SensorEntity):
             SensorDeviceClass.PM25 if key == "pm25" else SensorDeviceClass.DURATION
         )
         self._attr_native_unit_of_measurement = (
-            CONCENTRATION_MICROGRAMS_PER_CUBIC_METER if key == "pm25" else UnitOfTime.HOURS
+            UnitOfDensity.MICROGRAMS_PER_CUBIC_METER if key == "pm25" else UnitOfTime.HOURS
         )
         self._attr_state_class = SensorStateClass.MEASUREMENT
 
@@ -144,6 +145,13 @@ class QuboSensor(SensorEntity):
     def native_value(self):
         """Return the state of the sensor."""
         return self._hub.metrics.get(self._key)
+
+    @property
+    def last_reset(self):
+        """Return the start of the current local day for daily totals."""
+        if self._attr_state_class != SensorStateClass.TOTAL:
+            return None
+        return dt_util.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
     @property
     def should_poll(self) -> bool:
